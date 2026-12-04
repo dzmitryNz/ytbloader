@@ -28,6 +28,9 @@ type Downloader struct {
 	// cookies is a Netscape cookies file; yt-dlp only reports a view when it is
 	// logged in, so it is passed to downloads but not to listings.
 	cookies string
+	// retryDelay is the pause before retrying a download that hit YouTube's
+	// intermittent bot check.
+	retryDelay time.Duration
 }
 
 // Options carry the yt-dlp extraction settings. Every field is optional: an
@@ -117,6 +120,7 @@ func New(binaryPath, outputDir string, maxConcurrent int, opts Options) *Downloa
 		baseArgs:    baseArgs,
 		markWatched: opts.MarkWatched,
 		cookies:     opts.Cookies,
+		retryDelay:  3 * time.Second,
 	}
 }
 
@@ -178,11 +182,70 @@ func (d *Downloader) Download(ctx context.Context, req *DownloadRequest) (*Downl
 	}
 	dlArgs = d.args(append(dlArgs, "--", req.URL)...)
 
+	var runErr error
+	for attempt := 0; ; attempt++ {
+		runErr = d.runYtDlp(ctx, req, dlArgs)
+		if runErr == nil || ctx.Err() != nil || attempt >= botCheckRetries || !isBotCheck(runErr) {
+			break
+		}
+		select {
+		case <-time.After(d.retryDelay):
+		case <-ctx.Done():
+		}
+	}
+	if runErr != nil {
+		return nil, runErr
+	}
+
+	dlPath := lastLine(pathFileName)
+	if dlPath == "" {
+		return nil, fmt.Errorf("download completed but output path not reported")
+	}
+
+	ext := filepath.Ext(dlPath)
+	mp3Path := strings.TrimSuffix(dlPath, ext) + ".mp3"
+
+	if err := d.transcode(ctx, dlPath, mp3Path, req.OnProgress); err != nil {
+		return &DownloadResult{
+			OutputPath: dlPath,
+			Title:      filepath.Base(strings.TrimSuffix(dlPath, ext)),
+			Size:       fileSize(dlPath),
+		}, nil
+	}
+
+	os.Remove(dlPath)
+
+	title := filepath.Base(mp3Path)
+	titleExt := filepath.Ext(title)
+	if titleExt != "" {
+		title = title[:len(title)-len(titleExt)]
+	}
+
+	return &DownloadResult{
+		OutputPath: mp3Path,
+		Title:      title,
+		Size:       fileSize(mp3Path),
+	}, nil
+}
+
+// transcode converts the downloaded audio to mp3, reporting progress over the
+// second half of the bar. ffmpeg announces the track length on stderr and the
+// position reached on stdout, so the two together give a real percentage.
+// botCheckRetries is how many times a download is retried after YouTube's
+// "confirm you're not a bot" answer, which comes and goes for the same video.
+const botCheckRetries = 2
+
+func isBotCheck(err error) bool {
+	return strings.Contains(err.Error(), "not a bot")
+}
+
+// runYtDlp runs yt-dlp once and streams its progress to req.OnProgress.
+func (d *Downloader) runYtDlp(ctx context.Context, req *DownloadRequest, dlArgs []string) error {
 	cmd := exec.CommandContext(ctx, d.binaryPath, dlArgs...)
 	stdout, _ := cmd.StdoutPipe()
 	stderr, _ := cmd.StderrPipe()
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("failed to download: %w", err)
+		return fmt.Errorf("failed to download: %w", err)
 	}
 
 	var wg sync.WaitGroup
@@ -227,45 +290,13 @@ func (d *Downloader) Download(ctx context.Context, req *DownloadRequest) (*Downl
 	waitErr := cmd.Wait()
 	if waitErr != nil {
 		if ctx.Err() != nil {
-			return nil, fmt.Errorf("failed to download: %w", ctx.Err())
+			return fmt.Errorf("failed to download: %w", ctx.Err())
 		}
-		return nil, fmt.Errorf("failed to download: %w%s", waitErr, errLog.suffix())
+		return fmt.Errorf("failed to download: %w%s", waitErr, errLog.suffix())
 	}
-
-	dlPath := lastLine(pathFileName)
-	if dlPath == "" {
-		return nil, fmt.Errorf("download completed but output path not reported")
-	}
-
-	ext := filepath.Ext(dlPath)
-	mp3Path := strings.TrimSuffix(dlPath, ext) + ".mp3"
-
-	if err := d.transcode(ctx, dlPath, mp3Path, req.OnProgress); err != nil {
-		return &DownloadResult{
-			OutputPath: dlPath,
-			Title:      filepath.Base(strings.TrimSuffix(dlPath, ext)),
-			Size:       fileSize(dlPath),
-		}, nil
-	}
-
-	os.Remove(dlPath)
-
-	title := filepath.Base(mp3Path)
-	titleExt := filepath.Ext(title)
-	if titleExt != "" {
-		title = title[:len(title)-len(titleExt)]
-	}
-
-	return &DownloadResult{
-		OutputPath: mp3Path,
-		Title:      title,
-		Size:       fileSize(mp3Path),
-	}, nil
+	return nil
 }
 
-// transcode converts the downloaded audio to mp3, reporting progress over the
-// second half of the bar. ffmpeg announces the track length on stderr and the
-// position reached on stdout, so the two together give a real percentage.
 func (d *Downloader) transcode(ctx context.Context, srcPath, mp3Path string, onProgress func(int)) error {
 	ffArgs := []string{
 		"-i", srcPath,

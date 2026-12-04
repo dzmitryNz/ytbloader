@@ -278,3 +278,50 @@ func TestDownloadPassesCookiesOnlyWhenSet(t *testing.T) {
 		}
 	}
 }
+
+const botMsg = "ERROR: [youtube] abc: Sign in to confirm you’re not a bot. This helps protect our community."
+
+func TestDownloadRetriesBotCheck(t *testing.T) {
+	d, argvFile, _ := stubEnv(t)
+	d.retryDelay = time.Millisecond
+	t.Setenv("FAKE_FAIL_MSG", botMsg)
+	t.Setenv("FAKE_FAIL_TIMES", "2")
+
+	res, err := d.Download(context.Background(), &DownloadRequest{URL: "https://example.com/v"})
+	if err != nil {
+		t.Fatalf("Download should succeed on the third try: %v", err)
+	}
+	if res == nil || res.Title != "song" {
+		t.Errorf("res = %+v, want title song", res)
+	}
+	if n, _ := os.ReadFile(argvFile + ".count"); strings.TrimSpace(string(n)) != "3" {
+		t.Errorf("yt-dlp runs = %q, want 3", n)
+	}
+}
+
+func TestDownloadGivesUpAfterBotCheckRetries(t *testing.T) {
+	d, argvFile, _ := stubEnv(t)
+	d.retryDelay = time.Millisecond
+	t.Setenv("FAKE_FAIL_MSG", botMsg)
+
+	_, err := d.Download(context.Background(), &DownloadRequest{URL: "https://example.com/v"})
+	if err == nil || !strings.Contains(err.Error(), "not a bot") {
+		t.Fatalf("err = %v, want the bot-check message", err)
+	}
+	if n, _ := os.ReadFile(argvFile + ".count"); strings.TrimSpace(string(n)) != "3" {
+		t.Errorf("yt-dlp runs = %q, want 3 (1 try + 2 retries)", n)
+	}
+}
+
+func TestDownloadDoesNotRetryOtherErrors(t *testing.T) {
+	d, argvFile, _ := stubEnv(t)
+	d.retryDelay = time.Millisecond
+	t.Setenv("FAKE_FAIL_MSG", "ERROR: Video unavailable")
+
+	if _, err := d.Download(context.Background(), &DownloadRequest{URL: "https://example.com/v"}); err == nil {
+		t.Fatal("want an error")
+	}
+	if n, _ := os.ReadFile(argvFile + ".count"); strings.TrimSpace(string(n)) != "1" {
+		t.Errorf("yt-dlp runs = %q, want 1", n)
+	}
+}
